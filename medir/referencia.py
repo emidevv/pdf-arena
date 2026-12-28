@@ -625,40 +625,6 @@ def _componer(cb, ab, cs, as_, modo):
     return cr, ar
 
 
-def _mips(pm, a):
-    """Pirámide de una textura premultiplicada (pm, a): cada nivel, la media de 2×2 del anterior."""
-    out = [(pm, a)]
-    while out[-1][1].shape[0] >= 2 and out[-1][1].shape[0] % 2 == 0:
-        p, q = out[-1]
-        h = q.shape[0] // 2
-        out.append((p.reshape(h, 2, h, 2, 3).mean(axis=(1, 3)), q.reshape(h, 2, h, 2).mean(axis=(1, 3))))
-    return out
-
-
-def _muestrear(mips, tam, X, Y):
-    """Bilineal de la textura (forma de 0..1000, fila 0 arriba) en los puntos (X, Y) de la forma, en el nivel de la
-    pirámide cuyo lado se acerca más por arriba a `tam` (el tamaño de la forma en texeles del destino); fuera de la
-    caja de la forma, transparente. Devuelve (premultiplicado, alfa)."""
-    m = 0
-    while m + 1 < len(mips) and mips[m + 1][1].shape[0] >= tam:
-        m += 1
-    pm, a = mips[m]
-    r = a.shape[0]
-    u = X * (r / 1000) - 0.5
-    v = (1000 - Y) * (r / 1000) - 0.5
-    u0, v0 = np.floor(u).astype(np.int32), np.floor(v).astype(np.int32)
-    fu, fv = (u - u0).astype(np.float32), (v - v0).astype(np.float32)
-    sp, sa = 0, 0
-    for di, dj, w in ((0, 0, (1 - fv) * (1 - fu)), (0, 1, (1 - fv) * fu), (1, 0, fv * (1 - fu)), (1, 1, fv * fu)):
-        ii, jj = v0 + di, u0 + dj
-        ok = (ii >= 0) & (ii < r) & (jj >= 0) & (jj < r)
-        w = np.where(ok, w, 0).astype(np.float32)
-        ii, jj = np.clip(ii, 0, r - 1), np.clip(jj, 0, r - 1)
-        sp = sp + pm[ii, jj] * w[..., None]
-        sa = sa + a[ii, jj] * w
-    return sp, sa
-
-
 def _cinta(poli, radio, ancho, alto):
     """La parte de cada píxel de una rejilla de alto × ancho que tapa el trazo de la polilínea cerrada `poli` (en píxeles), de medio
     grosor `radio`: la unión, que donde el trazo se cruza consigo mismo cuenta una vez (ISO 32000 §8.5.3.2). Por muestras separadas
@@ -679,76 +645,97 @@ def _cinta(poli, radio, ancho, alto):
     return np.bincount(q // (ancho * m) // m * ancho + q % (ancho * m) // m, minlength=ancho * alto).reshape(alto, ancho) / m ** 2
 
 
-def _fractal_hoja(prm, curvas, res, ss=8):
-    """Las dos capas de la hoja del fractal (no es un grupo: se funden por separado), premultiplicadas, en una
-    textura de res×res de su forma (0..1000): el sombreado de la ronda recortado por la roseta y su contorno de 0,8."""
+def _a_cuadros(ancho, alto, ss, f):
+    """La imagen de ancho × alto en que cada píxel es la media de f en ss×ss puntos. f recibe las coordenadas de los puntos de un
+    cuadro (x, y, en píxeles, con y desde arriba) y devuelve sus cuatro canales."""
+    from multiprocessing.pool import ThreadPool        # casi todo el tiempo se va en numpy, que suelta el GIL
+    img, paso = np.empty((alto, ancho, 4), np.float32), max(1, 256 // ss)
+
+    def cuadro(y0, x0):
+        q = img[y0:y0 + paso, x0:x0 + paso]
+        h, w = q.shape[:2]
+        x, y = np.meshgrid(x0 + (np.arange(w * ss) + 0.5) / ss, y0 + (np.arange(h * ss) + 0.5) / ss)
+        q[:] = f(x, y).reshape(h, ss, w, ss, 4).mean(axis=(1, 3))
+    with ThreadPool() as pool:
+        pool.starmap(cuadro, [(y0, x0) for y0 in range(0, alto, paso) for x0 in range(0, ancho, paso)])
+    return img
+
+
+def _fractal_hoja(prm, curvas, res):
+    """Las dos capas de la hoja del fractal (no es un grupo: se funden por separado) en res×res puntos de su forma (0..1000, fila 0
+    abajo): el sombreado de la ronda dentro de la roseta y su contorno de 0,8. Cada una, (color y alfa, si es trazo)."""
     A, B, C = [float(v) for v in re.findall(r'(-?\d*\.\d+|\d+) mul (?:sin|cos)', prm['ps'])][:3]
     poli = _bezier_polilinea(g.rosette(curvas, petals=prm['petalos'], wob=prm['ondas']))
-    k = (np.arange(ss) + 0.5) / ss
-    pts = ((np.arange(res)[:, None] + k[None, :]).ravel()) * (1000 / res)
-    u, v = np.meshgrid(pts, 1000 - pts)                # x de la forma por columnas; y, de arriba abajo
-    dentro = _dentro_rejilla(np.stack([poli[:, 0], 1000 - poli[:, 1]], 1), pts, pts)
+    pts = (np.arange(res) + 0.5) * (1000 / res)
+    u, v = np.meshgrid(pts, pts)
     rr = (np.sin(np.radians(A * u * v)) + 1) / 2
     gg = (np.sin(np.radians(B * v)) + np.cos(np.radians(C * u)) + 2) / 4
-    col = np.stack([rr, gg, 1 - gg], -1) * dentro[..., None]
-    a_sh = dentro.reshape(res, ss, res, ss).mean(axis=(1, 3)).astype(np.float32)
-    p_sh = col.reshape(res, ss, res, ss, 3).mean(axis=(1, 3)).astype(np.float32)
-    a_st = _cinta(np.stack([poli[:, 0], 1000 - poli[:, 1]], 1) * (res / 1000), 0.4 * res / 1000, res, res).astype(np.float32)
-    p_st = (a_st[..., None] * np.array([0.12, 0.05, 0.25], np.float32)).astype(np.float32)
-    return (p_sh, a_sh), (p_st, a_st)
+    borde = np.zeros((res, res), bool)
+    for p, q in zip(poli, np.roll(poli, -1, axis=0)):  # los puntos a 0,4 o menos de cada tramo
+        i, j = (slice(*np.searchsorted(pts, (min(p[e], q[e]) - 0.4, max(p[e], q[e]) + 0.4))) for e in (1, 0))
+        x, y, d = u[i, j] - p[0], v[i, j] - p[1], q - p
+        t = np.clip((x * d[0] + y * d[1]) / (d @ d or 1), 0, 1)
+        borde[i, j] |= (x - t * d[0]) ** 2 + (y - t * d[1]) ** 2 <= 0.4 ** 2
+    tinta = np.broadcast_to([0.12, 0.05, 0.25], (res, res, 3))
+    return [(np.dstack([rr, gg, 1 - gg, _dentro_rejilla(poli, pts, pts)]).astype(np.float32), False),
+            (np.dstack([tinta, borde]).astype(np.float32), True)]
 
 
-def _fractal_grupo(prm, profundidad, lado, curvas=300, hoja=128, minimo=64, trozo=512):
-    """El nivel superior del fractal (un grupo aislado) en una textura de lado×lado de su forma: (color sin
-    premultiplicar, alfa). Cada nivel inferior, en una textura de al menos su tamaño dentro de esta (potencia de dos,
-    nunca menos de `minimo`), compuesto de abajo arriba con las fórmulas de ISO 32000 §11.3; las copias se colocan
-    muestreando la del hijo con su matriz, en el nivel de la pirámide de su tamaño."""
-    sh, st = _fractal_hoja(prm, curvas, hoja)
-    hijos = [(_mips(*sh), 0), (_mips(*st), 1)]         # (pirámide, 0 = relleno con ca, 1 = trazo con CA)
-    for nivel in range(1, profundidad + 1):
-        r = lado if nivel == profundidad else max(minimo, 2 ** math.ceil(math.log2(lado * 0.5 ** (profundidad - nivel))))
-        col = np.zeros((r, r, 3), np.float32)
-        alfa = np.zeros((r, r), np.float32)
-        for gname, esc, grados, cx, cy in prm['colocacion']:
-            ca, CA, modo, mascara = FRACTAL_GS[gname]
-            c, s_, tx, ty = g.mat_valores(esc, grados, cx, cy)
-            esq = np.array([[0, 0], [1000, 0], [0, 1000], [1000, 1000]], float)
-            ex, ey = c * esq[:, 0] - s_ * esq[:, 1] + tx, s_ * esq[:, 0] + c * esq[:, 1] + ty
-            j0, j1 = max(0, int(ex.min() * r / 1000) - 1), min(r, int(np.ceil(ex.max() * r / 1000)) + 1)
-            i0, i1 = max(0, int((1000 - ey.max()) * r / 1000) - 1), min(r, int(np.ceil((1000 - ey.min()) * r / 1000)) + 1)
-            xs = ((np.arange(j0, j1) + 0.5) * (1000 / r)).astype(np.float32)
-            for a0 in range(i0, i1, trozo):
-                a1 = min(i1, a0 + trozo)
-                ys = (1000 - (np.arange(a0, a1) + 0.5) * (1000 / r)).astype(np.float32)
-                PX, PY = np.meshgrid(xs, ys)
-                det = c * c + s_ * s_
-                X = (c * (PX - tx) + s_ * (PY - ty)) / det
-                Y = (-s_ * (PX - tx) + c * (PY - ty)) / det
-                m = 1.0
-                if mascara:
-                    m = np.clip(1 - (np.hypot(PX - 500, PY - 500) / 520) ** 1.5, 0, 1)
-                cb, ab = col[a0:a1, j0:j1], alfa[a0:a1, j0:j1]
-                for mips, trazo in hijos:
-                    pm, a = _muestrear(mips, r * esc, X, Y)
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        cs = np.where(a[..., None] > 0, pm / a[..., None], 0)
-                    cb, ab = _componer(cb, ab, cs, a * (CA if trazo else ca) * m, modo)
-                col[a0:a1, j0:j1], alfa[a0:a1, j0:j1] = cb, ab
-        if nivel < profundidad:
-            hijos = [(_mips(col * alfa[..., None], alfa), 0)]
-    return col, alfa
+def _fractal_copias(prm, hijos, x, y):
+    """Un nivel del fractal (un grupo aislado) en los puntos (x, y) de su forma: color sin premultiplicar y alfa. Las cinco copias
+    del anterior se leen en el punto de su textura que cae más cerca, sin promediar nada, y se funden con las fórmulas de ISO 32000
+    §11.3: no son lineales, y fundir promedios no es promediar lo fundido."""
+    x, y = x.ravel().astype(np.float32), y.ravel().astype(np.float32)
+    out = np.zeros((len(x), 4), np.float32)
+    for gname, esc, grados, cx, cy in prm['colocacion']:
+        ca, CA, modo, mascara = FRACTAL_GS[gname]
+        c, s_, tx, ty = g.mat_valores(esc, grados, cx, cy)
+        a, b = c / (c * c + s_ * s_) / 1000, s_ / (c * c + s_ * s_) / 1000
+        X, Y = (x - tx) * a + (y - ty) * b, (y - ty) * a - (x - tx) * b      # en la copia, de 0 a 1
+        k = np.flatnonzero((X >= 0) & (X < 1) & (Y >= 0) & (Y < 1))
+        if not k.size:
+            continue
+        m = np.clip(1 - (np.hypot(x[k] - 500, y[k] - 500) / 520) ** 1.5, 0, 1) if mascara else 1
+        cb, ab = out[k, :3], out[k, 3]
+        for textura, trazo in hijos:
+            r = len(textura)
+            i, j = (np.minimum((v[k] * r).astype(np.int64), r - 1) for v in (Y, X))
+            v = textura.reshape(-1, 4)[i * r + j]
+            cb, ab = _componer(cb, ab, v[:, :3], v[:, 3] * (CA if trazo else ca) * m, modo)
+        out[k, :3], out[k, 3] = cb, ab
+    return out
 
 
-def ref_fractal(semilla, profundidad=11, curvas=300, n=None, ss=4, hoja=128, minimo=64, trozo=512):
-    """La página del fractal (generar.gen_fractal): cada nivel, un grupo aislado de cinco copias del anterior con sus
-    modos de fusión, opacidades y la máscara de luminancia (_fractal_grupo), con al menos `ss` muestras por píxel de
-    la página en cada textura. Sobre blanco y reducida a n×n; con semilla, con el cuadro testigo encima
-    (ref_fractal_testigo). Imagen 0..1."""
-    n = N if n is None else n
-    prm = g.fractal_params(semilla)
-    col, alfa = _fractal_grupo(prm, profundidad, n * ss, curvas, hoja, minimo, trozo)
-    img = col * alfa[..., None] + (1 - alfa[..., None])
-    img = img.reshape(n, ss, n, ss, 3).mean(axis=(1, 3))
+def _fractal_hijos(prm, profundidad, lado, ss, curvas=300):
+    """Las copias que lleva el nivel `profundidad` del fractal, que mide `lado` puntos: cada nivel de los de abajo, en una textura con
+    los puntos que le tocan por su tamaño, y nunca menos de los de 64 píxeles."""
+    hijos = _fractal_hoja(prm, curvas, 64 * ss)
+    for nivel in range(1, profundidad):
+        r = max(64 * ss, math.ceil(lado * 0.5 ** (profundidad - nivel)))
+        hijos = [(_a_cuadros(r, r, 1, lambda x, y: _fractal_copias(prm, hijos, x * (1000 / r), y * (1000 / r))), False)]
+    return hijos
+
+
+def _puntos(semilla):
+    """Puntos por lado que se promedian en cada píxel del fractal y del infinito: de 29 a 35, los que sortee la semilla. Con todos sale
+    el mismo dibujo, pero nadie puede clavar la respuesta copiando su rejilla."""
+    return 32 if semilla is None else g.azar_dibujo(semilla, 'puntos').randint(29, 35)
+
+
+def _sobre_blanco(v):
+    """El color de cada punto sobre el papel y cuánto hay pintado en él."""
+    return np.concatenate([v[:, :3] * v[:, 3:] + 1 - v[:, 3:], v[:, 3:]], 1)
+
+
+def ref_fractal(semilla, profundidad=11, curvas=300, n=None, ss=None):
+    """La página del fractal (generar.gen_fractal): cada nivel, un grupo aislado de cinco copias del anterior con sus modos de
+    fusión, opacidades y la máscara de luminancia (_fractal_copias). Se compone punto a punto, y el único promedio es el de los
+    ss×ss puntos de cada píxel, al final y sobre blanco; con semilla, con el cuadro testigo encima (ref_fractal_testigo). Imagen
+    0..1."""
+    n, ss = N if n is None else n, ss or _puntos(semilla)
+    prm, e = g.fractal_params(semilla), 1000 / n
+    hijos = _fractal_hijos(prm, profundidad, n * ss, ss, curvas)
+    img = _a_cuadros(n, n, ss, lambda x, y: _sobre_blanco(_fractal_copias(prm, hijos, x * e, 1000 - y * e)))[..., :3]
     if semilla is not None:
         (X0, Y0, X1, Y1), t = ref_fractal_testigo(semilla, curvas, n)
         img[Y0:Y1, X0:X1] = t
@@ -789,35 +776,18 @@ def _de_pagina(x, y, w, h, giro, k):
     return (h - y) * k, (w - x) * k
 
 
-def ref_infinito(semilla, pagina, paginas=1_000_000, profundidad=5, n=None, ss=4, trozo=256):
-    """Una página del infinito (generar.gen_infinito): sobre blanco, el fractal de profundidad 5 (_fractal_grupo)
+def ref_infinito(semilla, pagina, paginas=1_000_000, profundidad=5, n=None, ss=None):
+    """Una página del infinito (generar.gen_infinito): sobre blanco, el fractal de profundidad 5 (_fractal_copias)
     con su escala y su giro, y encima el rótulo «Pagina k de N» en negro, con los contornos de Noto Sans (incrustada
     desde el 21-12-2026). Con el /Rotate heredado y el lado mayor a n píxeles (el otro, redondeado, como
     adaptadores/comun.h). La imagen, 0..1, y cuánto hay pintado en cada píxel: la página no pinta su fondo."""
-    n = N if n is None else n
+    n, ss = N if n is None else n, ss or _puntos(semilla)
     prm = g.fractal_params(semilla)
     pg = infinito_pagina(semilla, pagina, paginas)
     w, h, giro = pg['w'], pg['h'], pg['giro']
     dw, dh = (w, h) if giro in (0, 180) else (h, w)
     k = n / max(dw, dh)
     W, H = (n, int(n * dh / dw + 0.5)) if dw >= dh else (int(n * dw / dh + 0.5), n)
-    tam = 1000 * pg['escala'] * k * ss                 # lado de la forma del fractal en muestras
-    lado = 2 ** math.ceil(math.log2(max(tam, 64)))
-    col, alfa = _fractal_grupo(prm, profundidad, lado)
-    mips = _mips(col * alfa[..., None], alfa)
-    a_, b_, c_, d_, e_, f_ = pg['mat']
-    det = a_ * d_ - b_ * c_
-    img, pintado = np.ones((H * ss, W * ss, 3), np.float32), np.zeros((H * ss, W * ss), np.float32)
-    xs = ((np.arange(W * ss) + 0.5) / ss).astype(np.float64)
-    for r0 in range(0, H * ss, trozo):
-        r1 = min(H * ss, r0 + trozo)
-        ys = (np.arange(r0, r1) + 0.5) / ss
-        PX, PY = np.meshgrid(xs, ys)
-        x, y = _a_pagina(PX, PY, w, h, giro, k)
-        u = (d_ * (x - e_) - c_ * (y - f_)) / det
-        v = (-b_ * (x - e_) + a_ * (y - f_)) / det
-        pm, a = _muestrear(mips, tam, u, v)
-        img[r0:r1], pintado[r0:r1] = pm + (1 - a[..., None]), a
     # El rótulo, en negro: los contornos de los glifos de Noto Sans, con su avance, a `cuerpo` puntos.
     f = g.noto()
     x0, y0 = pg['origen']
@@ -826,17 +796,24 @@ def ref_infinito(semilla, pagina, paginas=1_000_000, profundidad=5, n=None, ss=4
         gid = f.cmap[ord(ch)]
         for q in f.contornos(gid, 16):
             gx, gy = x0 + q[:, 0] / f.upem * pg['cuerpo'], y0 + q[:, 1] / f.upem * pg['cuerpo']
-            X, Y = _de_pagina(gx, gy, w, h, giro, k)
-            polis.append(np.stack([X * ss, Y * ss], 1))
+            polis.append(np.stack(_de_pagina(gx, gy, w, h, giro, k), 1))
         x0 += f.avance(gid) / f.upem * pg['cuerpo']
-    if polis:
-        todo = np.vstack(polis)
-        c0, c1 = max(0, int(todo[:, 0].min()) - 1), min(W * ss, int(np.ceil(todo[:, 0].max())) + 1)
-        f0, f1 = max(0, int(todo[:, 1].min()) - 1), min(H * ss, int(np.ceil(todo[:, 1].max())) + 1)
-        if c1 > c0 and f1 > f0:
-            dentro = _dentro_rejilla(polis, np.arange(c0, c1) + 0.5, np.arange(f0, f1) + 0.5)
-            img[f0:f1, c0:c1][dentro], pintado[f0:f1, c0:c1][dentro] = 0, 1
-    return img.reshape(H, ss, W, ss, 3).mean(axis=(1, 3)), pintado.reshape(H, ss, W, ss).mean(axis=(1, 3))
+    todo = np.vstack(polis)
+    hijos = _fractal_hijos(prm, profundidad, 1000 * pg['escala'] * k * ss, ss)
+    a_, b_, c_, d_, e_, f_ = pg['mat']
+    det = a_ * d_ - b_ * c_
+
+    def puntos(X, Y):
+        x, y = _a_pagina(X, Y, w, h, giro, k)
+        u, v = (d_ * (x - e_) - c_ * (y - f_)) / det, (a_ * (y - f_) - b_ * (x - e_)) / det
+        out = _fractal_copias(prm, hijos, u, v)
+        out[:, 3] *= ((u >= 0) & (u <= 1000) & (v >= 0) & (v <= 1000)).ravel()
+        out = _sobre_blanco(out)
+        if (todo.max(0) >= (X[0, 0], Y[0, 0])).all() and (todo.min(0) <= (X[-1, -1], Y[-1, -1])).all():
+            out[_dentro_rejilla(polis, X[0], Y[:, 0]).ravel()] = 0, 0, 0, 1
+        return out
+    img = _a_cuadros(W, H, ss, puntos)
+    return img[..., :3], img[..., 3]
 
 
 PERGAMINO_ROTULO = (0.55, 65)   # el rótulo «Pagina k de N» (Helvetica sin incrustar) cae en x < 0,55·W y a menos
