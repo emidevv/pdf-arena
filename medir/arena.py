@@ -152,8 +152,8 @@ FOLIUM_COMMIT = 'd090842c3ab2a4c1db8d550053c7bd31631214ee'
 PDF_COMMON_COMMIT = '11fc7c4feb05a84de293f6b79f38e734a1840596'
 # Etiqueta de COBOL PDF que se compila (ver compilar); su binario `cobolpdf` ya es el adaptador.
 COBOLPDF_TAG = 'v0.6.2'
-# Etiqueta de emiPDF que se compila (ver compilar), commit 80d1f2e; su binario `emipdf` ya es el adaptador.
-EMIPDF_TAG = 'v1.7.0'
+# Etiqueta de emiPDF que se compila (ver compilar), commit 7ee21b6; su binario `emipdf` ya es el adaptador.
+EMIPDF_TAG = 'v1.8.0'
 # Etiqueta de Sangría que se compila y el Blood oficial con el que se compila (ver compilar).
 SANGRIA_TAG = 'v0.1.1'
 BLOOD_VERSION = '0.0.21'
